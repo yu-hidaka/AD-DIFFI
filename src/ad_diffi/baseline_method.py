@@ -1,603 +1,307 @@
-"""
-Original DIFFI baseline implementation.
+"""Published in-bag DIFFI and a forest-grouped sensitivity comparator.
 
-This module contains only the original DIFFI implementation.
-AD-DIFFI, RSO, and Z-score normalization are implemented elsewhere.
+References:
+    Carletti, Terzi, and Susto, doi:10.1016/j.engappai.2022.105730
+    https://github.com/mattiacarletti/DIFFI
 
-The implementation follows the public DIFFI code:
-- tree-wise in-bag observations;
-- tree-wise outlier/inlier separation;
-- IIC-adjusted path contributions;
-- separate outlier and inlier cumulative feature importance;
-- global feature importance as outlier contribution divided by inlier
-  contribution.
+This implementation uses public scikit-learn tree traversal methods. It
+does not apply AD-DIFFI's enrichment, binary root-only rule or permutation
+standardization.
 """
 
 from __future__ import annotations
 
-import time
-from math import ceil
-from typing import Any, Callable, Optional, Tuple
+from collections.abc import Callable
+from dataclasses import dataclass
+from time import perf_counter
+from typing import Literal
 
 import numpy as np
 from sklearn.ensemble import IsolationForest
+from sklearn.utils.validation import check_is_fitted
+
+Grouping = Literal["tree", "forest"]
+TreeScorer = Callable[[IsolationForest, int, np.ndarray], np.ndarray]
+
+__all__ = [
+    "DiffiResult",
+    "compute_diffi_details",
+    "decision_function_single_tree",
+    "diffi_ib",
+    "local_diffi",
+    "original_diffi_importance",
+]
 
 
-def _get_iic(
-    estimator: Any,
-    predictions: np.ndarray,
-    is_leaves: np.ndarray,
-    adjust_iic: bool = True,
+@dataclass(frozen=True)
+class DiffiResult:
+    """Feature-wise arrays in the original X column order.
+
+    A group's CFI and path-occurrence count are pooled over the included
+    trees. GFI is CFI divided by this count, or zero when count is zero.
+    Status distinguishes finite ratios, positive infinity, and undefined
+    zero-over-zero ratios. It is not a downstream feature-selection rule.
+    """
+
+    scores: np.ndarray
+    cfi_out: np.ndarray
+    cfi_in: np.ndarray
+    count_out: np.ndarray
+    count_in: np.ndarray
+    gfi_out: np.ndarray
+    gfi_in: np.ndarray
+    status: np.ndarray
+    grouping: Grouping
+    trees_used: int
+    trees_skipped: int
+    elapsed_time: float
+
+
+def _validated_matrix(iforest: IsolationForest, X: np.ndarray) -> np.ndarray:
+    check_is_fitted(
+        iforest, ("estimators_", "n_features_in_", "max_samples_", "offset_")
+    )
+    data = np.asarray(X, dtype=np.float32, order="C")
+    if data.ndim != 2 or data.shape[1] != iforest.n_features_in_:
+        raise ValueError("X must be a 2D matrix matching the fitted feature count.")
+    if data.shape[0] == 0 or not np.isfinite(data).all():
+        raise ValueError("X must contain at least one row and only finite values.")
+    return data
+
+
+def _require_full_feature_order(iforest: IsolationForest) -> None:
+    features = np.arange(iforest.n_features_in_)
+    if any(
+        not np.array_equal(columns, features)
+        for columns in iforest.estimators_features_
+    ):
+        raise ValueError(
+            "DIFFI attribution requires all features in order in every tree; use max_features=1.0."
+        )
+
+
+def _average_path_length(occupancy: np.ndarray) -> np.ndarray:
+    """Isolation Forest's approximate expected path length for a leaf size."""
+    n = np.asarray(occupancy, dtype=float)
+    result = np.zeros_like(n)
+    result[n == 2] = 1.0
+    large = n > 2
+    m = n[large]
+    result[large] = 2.0 * (np.log(m - 1.0) + np.euler_gamma) - 2.0 * (m - 1.0) / m
+    return result
+
+
+def _tree_decisions(estimator, rows, path_sizes, scale, offset):
+    leaves = estimator.apply(rows)
+    corrected = (
+        path_sizes + _average_path_length(estimator.tree_.n_node_samples[leaves]) - 1.0
+    )
+    return -np.power(2.0, -corrected / scale) - offset
+
+
+def _single_tree_scale(iforest: IsolationForest) -> float:
+    scale = float(_average_path_length([iforest.max_samples_])[0])
+    if scale <= 0:
+        raise ValueError("Published single-tree scoring requires max_samples_ >= 2.")
+    return scale
+
+
+def decision_function_single_tree(
+    iforest: IsolationForest, tree_index: int, X: np.ndarray
 ) -> np.ndarray:
+    """Score rows by one fitted tree, then subtract the fitted forest offset.
+
+    This score uses isolation depth plus the terminal leaf-size correction.
+    In contrast, path contributions are weighted by uncorrected leaf depth.
     """
-    Compute the Induced Imbalance Coefficient (IIC) for one isolation tree.
-    """
-    desired_min = 0.5
-    desired_max = 1.0
-    epsilon = 0.0
-
-    tree = estimator.tree_
-
-    n_nodes = tree.node_count
-    lambda_values = np.zeros(
-        n_nodes,
-        dtype=float,
+    data = _validated_matrix(iforest, X)
+    estimator = iforest.estimators_[tree_index]
+    columns = iforest.estimators_features_[tree_index]
+    rows = data[:, columns]
+    path_sizes = np.diff(estimator.decision_path(rows).indptr)
+    return _tree_decisions(
+        estimator, rows, path_sizes, _single_tree_scale(iforest), iforest.offset_
     )
 
-    children_left = tree.children_left
-    children_right = tree.children_right
 
-    if predictions.shape[0] == 0:
-        return lambda_values
-
-    node_indicator = (
-        estimator
-        .decision_path(predictions)
-        .toarray()
-    )
-
-    n_samples_node = np.sum(
-        node_indicator,
-        axis=0,
-    )
-
-    for node in range(n_nodes):
-        n_current = n_samples_node[node]
-
-        if (
-            n_current <= 1
-            or is_leaves[node]
-        ):
-            lambda_values[node] = -1.0
-            continue
-
-        n_left = n_samples_node[
-            children_left[node]
-        ]
-
-        n_right = n_samples_node[
-            children_right[node]
-        ]
-
-        if n_left == 0 or n_right == 0:
-            lambda_values[node] = epsilon
-            continue
-
-        current_min = (
-            0.5
-            if n_current % 2 == 0
-            else ceil(n_current / 2)
-            / n_current
+def _group_contributions(path, inverse_depth, tree, mask, n_features, adjust_iic):
+    group_paths = path[mask]
+    visits = np.asarray(group_paths.sum(axis=0)).ravel()
+    weights = np.asarray(group_paths.T @ inverse_depth[mask]).ravel()
+    nodes = np.flatnonzero((tree.children_left >= 0) & (visits >= 2))
+    n = visits[nodes]
+    left = visits[tree.children_left[nodes]]
+    right = visits[tree.children_right[nodes]]
+    both = (left > 0) & (right > 0)
+    iic = np.zeros(len(nodes), dtype=float)
+    imbalance = np.maximum(left[both], right[both]) / n[both]
+    if adjust_iic:
+        lower = np.ceil(n[both] / 2.0) / n[both]
+        upper = (n[both] - 1.0) / n[both]
+        scaled = upper > lower
+        imbalance[scaled] = 0.5 + 0.5 * (imbalance[scaled] - lower[scaled]) / (
+            upper[scaled] - lower[scaled]
         )
-
-        current_max = (
-            n_current - 1
-        ) / n_current
-
-        imbalance = max(
-            n_left,
-            n_right,
-        ) / n_current
-
-        if (
-            adjust_iic
-            and current_min != current_max
-        ):
-            lambda_values[node] = (
-                (imbalance - current_min)
-                / (current_max - current_min)
-                * (desired_max - desired_min)
-                + desired_min
-            )
-        else:
-            lambda_values[node] = imbalance
-
-    return lambda_values
+    iic[both] = imbalance
+    columns = tree.feature[nodes]
+    cfi = np.bincount(columns, weights=weights[nodes] * iic, minlength=n_features)
+    # One-sided splits have zero IIC but still count when visits >= 2.
+    counts = np.bincount(columns, weights=n, minlength=n_features).astype(np.int64)
+    return cfi, counts
 
 
-def _tree_depths_and_leaves(
-    estimator: Any,
-) -> Tuple[np.ndarray, np.ndarray]:
-    """
-    Calculate node depths and leaf indicators for one isolation tree.
-    """
-    tree = estimator.tree_
-
-    n_nodes = tree.node_count
-    children_left = tree.children_left
-    children_right = tree.children_right
-
-    node_depth = np.zeros(
-        n_nodes,
-        dtype=np.int64,
-    )
-
-    is_leaves = np.zeros(
-        n_nodes,
-        dtype=bool,
-    )
-
-    stack = [(0, -1)]
-
-    while stack:
-        node_id, parent_depth = stack.pop()
-
-        node_depth[node_id] = (
-            parent_depth + 1
-        )
-
-        if (
-            children_left[node_id]
-            != children_right[node_id]
-        ):
-            stack.append(
-                (
-                    children_left[node_id],
-                    parent_depth + 1,
-                )
-            )
-            stack.append(
-                (
-                    children_right[node_id],
-                    parent_depth + 1,
-                )
-            )
-        else:
-            is_leaves[node_id] = True
-
-    return node_depth, is_leaves
-
-
-def _default_tree_score(
+def compute_diffi_details(
     iforest: IsolationForest,
-    tree_index: int,
     X: np.ndarray,
-) -> np.ndarray:
+    adjust_iic: bool = True,
+    tree_score_function: TreeScorer | None = None,
+    *,
+    grouping: Grouping = "tree",
+) -> DiffiResult:
+    """Compute global DIFFI and the feature-wise components of its ratio.
+
+    X must be the original fitting matrix in the original row/column order:
+    the fitted model's in-bag indices refer to those rows. All features
+    must be available in their original order in every tree.
+
+    The default "tree" uses published DIFFI's single-tree decision rule.
+    An optional callback receives (iforest, tree_index, X_inbag) with
+    float32 rows. A custom callback is not necessarily published DIFFI.
+    "forest" is a separate sensitivity comparator; it uses the fitted
+    forest's decision function and cannot be combined with the callback.
+
+    Both modes use < 0 for outliers, > 0 for inliers, exclude exact-zero
+    decisions, and skip trees without both groups. The final division
+    preserves +inf for positive/zero and NaN for zero/zero. The sensitivity
+    comparator does not reproduce the legacy zero-denominator substitution.
     """
-    Fallback tree-level score.
+    start = perf_counter()
+    if grouping not in ("tree", "forest"):
+        raise ValueError("grouping must be 'tree' or 'forest'.")
+    if tree_score_function is not None and (
+        grouping != "tree" or not callable(tree_score_function)
+    ):
+        raise ValueError(
+            "tree_score_function must be callable and requires grouping='tree'."
+        )
 
-    The public DIFFI implementation uses a project-specific
-    decision_function_single_tree function. This fallback uses the
-    per-tree path depth only and is intended for compatibility checks,
-    not as a replacement when the original helper is available.
-    """
-    estimator = iforest.estimators_[
-        tree_index
-    ]
+    data = _validated_matrix(iforest, X)
+    _require_full_feature_order(iforest)
+    n_features = data.shape[1]
+    inbag = iforest.estimators_samples_
+    if len(inbag) != len(iforest.estimators_):
+        raise ValueError(
+            "The fitted forest does not expose one in-bag sample per tree."
+        )
+    forest_scores = iforest.decision_function(data) if grouping == "forest" else None
+    use_default = grouping == "tree" and tree_score_function is None
+    scale = _single_tree_scale(iforest) if use_default else None
 
-    node_indicator = (
-        estimator
-        .decision_path(X)
-        .toarray()
-    )
-
-    leaf_nodes = np.argmax(
-        node_indicator,
-        axis=1,
-    )
-
-    node_depth, _ = _tree_depths_and_leaves(
-        estimator
-    )
-
-    depths = node_depth[leaf_nodes]
-
-    return -depths.astype(float)
-
-
-def _get_tree_score_function(
-    tree_score_function: Optional[
-        Callable[
-            [
-                IsolationForest,
-                int,
-                np.ndarray,
-            ],
-            np.ndarray,
-        ]
-    ],
-):
-    if tree_score_function is not None:
-        return tree_score_function
-
-    return _default_tree_score
-
-
-def _accumulate_path_contributions(
-    estimator: Any,
-    X_subset: np.ndarray,
-    is_leaves: np.ndarray,
-    node_depth: np.ndarray,
-    cfi: np.ndarray,
-    counters: np.ndarray,
-    adjust_iic: bool,
-) -> None:
-    """
-    Accumulate IIC-adjusted path contributions for one observation subset.
-    """
-    if X_subset.shape[0] == 0:
-        return
-
-    tree = estimator.tree_
-    split_features = tree.feature
-
-    lambda_values = _get_iic(
-        estimator=estimator,
-        predictions=X_subset,
-        is_leaves=is_leaves.copy(),
-        adjust_iic=adjust_iic,
-    )
-
-    node_indicator = (
-        estimator
-        .decision_path(X_subset)
-        .toarray()
-    )
-
-    for row in range(X_subset.shape[0]):
-        path = np.where(
-            node_indicator[row] == 1
-        )[0]
-
-        if len(path) == 0:
-            continue
-
-        leaf_depth = node_depth[
-            path[-1]
-        ]
-
-        if leaf_depth <= 0:
-            continue
-
-        for node in path:
-            feature_index = split_features[node]
-            lambda_value = lambda_values[node]
-
-            if feature_index < 0:
-                continue
-
-            if lambda_value == -1:
-                continue
-
-            cfi[feature_index] += (
-                lambda_value / leaf_depth
+    cfi = np.zeros((2, n_features))
+    counts = np.zeros((2, n_features), dtype=np.int64)
+    used = 0
+    for k, (estimator, indices) in enumerate(zip(iforest.estimators_, inbag)):
+        if np.any(indices >= len(data)):
+            raise ValueError(
+                "X is missing fitting rows required by the model's in-bag indices."
             )
+        rows = data[indices]
+        path = estimator.decision_path(rows).tocsr()
+        sizes = np.diff(path.indptr)
+        if use_default:
+            decisions = _tree_decisions(estimator, rows, sizes, scale, iforest.offset_)
+        elif forest_scores is not None:
+            decisions = forest_scores[indices]
+        else:
+            decisions = np.asarray(tree_score_function(iforest, k, rows), dtype=float)
+            if decisions.shape != (len(rows),) or not np.isfinite(decisions).all():
+                raise ValueError(
+                    "tree_score_function must return one finite score per in-bag row."
+                )
+        groups = (decisions < 0, decisions > 0)
+        if not all(mask.any() for mask in groups):
+            continue
+        used += 1
+        depths = sizes - 1
+        weights = np.divide(1.0, depths, out=np.zeros(len(rows)), where=depths > 0)
+        for group, mask in enumerate(groups):
+            part, occurrence = _group_contributions(
+                path, weights, estimator.tree_, mask, n_features, adjust_iic
+            )
+            cfi[group] += part
+            counts[group] += occurrence
 
-            counters[feature_index] += 1
+    gfi = np.divide(cfi, counts, out=np.zeros_like(cfi), where=counts > 0)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        scores = gfi[0] / gfi[1]
+    status = np.where(
+        np.isnan(scores),
+        "undefined",
+        np.where(np.isposinf(scores), "positive_infinity", "finite"),
+    )
+    return DiffiResult(
+        scores=scores,
+        cfi_out=cfi[0],
+        cfi_in=cfi[1],
+        count_out=counts[0],
+        count_in=counts[1],
+        gfi_out=gfi[0],
+        gfi_in=gfi[1],
+        status=status,
+        grouping=grouping,
+        trees_used=used,
+        trees_skipped=len(iforest.estimators_) - used,
+        elapsed_time=perf_counter() - start,
+    )
 
 
 def original_diffi_importance(
     iforest: IsolationForest,
     X: np.ndarray,
     adjust_iic: bool = True,
-    tree_score_function: Optional[
-        Callable[
-            [
-                IsolationForest,
-                int,
-                np.ndarray,
-            ],
-            np.ndarray,
-        ]
-    ] = None,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float]:
-    """
-    Calculate Original DIFFI global feature importance.
-
-    Parameters
-    ----------
-    iforest:
-        A fitted sklearn IsolationForest.
-
-    X:
-        Data matrix used by the fitted forest.
-
-    adjust_iic:
-        Whether to apply IIC adjustment.
-
-    tree_score_function:
-        Function used to calculate tree-level outlier/inlier scores.
-        The expected signature is:
-
-            tree_score_function(iforest, tree_index, X)
-
-        If omitted, a path-depth fallback is used. For exact reproduction
-        of the public DIFFI implementation, pass the original
-        decision_function_single_tree function.
-
-    Returns
-    -------
-    fi:
-        Global Original DIFFI feature-importance ratio.
-
-    cfi_outliers:
-        Raw cumulative feature contributions from outliers.
-
-    cfi_inliers:
-        Raw cumulative feature contributions from inliers.
-
-    elapsed_time:
-        Runtime in seconds.
-    """
-    start_time = time.time()
-
-    X = np.asarray(
-        X,
-        dtype=float,
+    tree_score_function: TreeScorer | None = None,
+    *,
+    grouping: Grouping = "tree",
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+    """Legacy return signature: (scores, raw CFI out, raw CFI in, seconds)."""
+    result = compute_diffi_details(
+        iforest, X, adjust_iic, tree_score_function, grouping=grouping
     )
-
-    n_features = X.shape[1]
-
-    estimators = iforest.estimators_
-    in_bag_samples = (
-        iforest.estimators_samples_
-    )
-
-    cfi_outliers = np.zeros(
-        n_features,
-        dtype=float,
-    )
-
-    cfi_inliers = np.zeros(
-        n_features,
-        dtype=float,
-    )
-
-    counter_outliers = np.zeros(
-        n_features,
-        dtype=int,
-    )
-
-    counter_inliers = np.zeros(
-        n_features,
-        dtype=int,
-    )
-
-    tree_score = _get_tree_score_function(
-        tree_score_function
-    )
-
-    for tree_index, estimator in enumerate(
-        estimators
-    ):
-        in_bag_indices = list(
-            in_bag_samples[tree_index]
-        )
-
-        X_in_bag = X[in_bag_indices]
-
-        scores_in_bag = tree_score(
-            iforest,
-            tree_index,
-            X_in_bag,
-        )
-
-        X_outliers = X_in_bag[
-            scores_in_bag < 0
-        ]
-
-        X_inliers = X_in_bag[
-            scores_in_bag > 0
-        ]
-
-        if (
-            X_outliers.shape[0] == 0
-            or X_inliers.shape[0] == 0
-        ):
-            continue
-
-        node_depth, is_leaves = (
-            _tree_depths_and_leaves(
-                estimator
-            )
-        )
-
-        _accumulate_path_contributions(
-            estimator=estimator,
-            X_subset=X_outliers,
-            is_leaves=is_leaves,
-            node_depth=node_depth,
-            cfi=cfi_outliers,
-            counters=counter_outliers,
-            adjust_iic=adjust_iic,
-        )
-
-        _accumulate_path_contributions(
-            estimator=estimator,
-            X_subset=X_inliers,
-            is_leaves=is_leaves,
-            node_depth=node_depth,
-            cfi=cfi_inliers,
-            counters=counter_inliers,
-            adjust_iic=adjust_iic,
-        )
-
-    fi_outliers = np.divide(
-        cfi_outliers,
-        counter_outliers,
-        out=np.zeros_like(
-            cfi_outliers
-        ),
-        where=counter_outliers > 0,
-    )
-
-    fi_inliers = np.divide(
-        cfi_inliers,
-        counter_inliers,
-        out=np.zeros_like(
-            cfi_inliers
-        ),
-        where=counter_inliers > 0,
-    )
-
-    fi = np.divide(
-        fi_outliers,
-        fi_inliers,
-        out=np.zeros_like(
-            fi_outliers
-        ),
-        where=fi_inliers != 0,
-    )
-
-    elapsed_time = (
-        time.time() - start_time
-    )
-
-    return (
-        fi,
-        cfi_outliers,
-        cfi_inliers,
-        elapsed_time,
-    )
+    return result.scores, result.cfi_out, result.cfi_in, result.elapsed_time
 
 
 def diffi_ib(
     iforest: IsolationForest,
     X: np.ndarray,
     adjust_iic: bool = True,
-    tree_score_function: Optional[
-        Callable[
-            [
-                IsolationForest,
-                int,
-                np.ndarray,
-            ],
-            np.ndarray,
-        ]
-    ] = None,
-) -> Tuple[np.ndarray, float]:
-    """
-    Backward-compatible public API.
-
-    Returns
-    -------
-    fi:
-        Original DIFFI global feature importance.
-
-    elapsed_time:
-        Runtime in seconds.
-    """
-    fi, _, _, elapsed_time = (
-        original_diffi_importance(
-            iforest=iforest,
-            X=X,
-            adjust_iic=adjust_iic,
-            tree_score_function=tree_score_function,
-        )
+    tree_score_function: TreeScorer | None = None,
+    *,
+    grouping: Grouping = "tree",
+) -> tuple[np.ndarray, float]:
+    """Legacy return signature: (scores, seconds)."""
+    result = compute_diffi_details(
+        iforest, X, adjust_iic, tree_score_function, grouping=grouping
     )
+    return result.scores, result.elapsed_time
 
-    return fi, elapsed_time
 
-
-def local_diffi(
-    iforest: IsolationForest,
-    x: np.ndarray,
-) -> Tuple[np.ndarray, float]:
-    """
-    Calculate local DIFFI feature importance for one observation.
-    """
-    start_time = time.time()
-
-    x = np.asarray(
-        x,
-        dtype=float,
-    ).reshape(1, -1)
-
-    n_features = x.shape[1]
-
-    cfi = np.zeros(
-        n_features,
-        dtype=float,
-    )
-
-    counters = np.zeros(
-        n_features,
-        dtype=int,
-    )
-
-    max_samples = iforest.max_samples_
-
-    max_depth = int(
-        np.ceil(
-            np.log2(max_samples)
-        )
-    )
-
+def local_diffi(iforest: IsolationForest, x: np.ndarray) -> tuple[np.ndarray, float]:
+    """Local DIFFI for one observation; returns (feature scores, seconds)."""
+    start = perf_counter()
+    row = _validated_matrix(iforest, np.asarray(x).reshape(1, -1))
+    _require_full_feature_order(iforest)
+    p = row.shape[1]
+    cfi = np.zeros(p)
+    counts = np.zeros(p, dtype=np.int64)
+    max_depth = int(np.ceil(np.log2(iforest.max_samples_)))
     for estimator in iforest.estimators_:
-        node_depth, is_leaves = (
-            _tree_depths_and_leaves(
-                estimator
-            )
-        )
-
-        node_indicator = (
-            estimator
-            .decision_path(x)
-            .toarray()
-        )
-
-        path = np.where(
-            node_indicator[0] == 1
-        )[0]
-
-        if len(path) == 0:
+        path = estimator.decision_path(row).indices
+        depth = len(path) - 1
+        if depth <= 0 or max_depth <= 0:
             continue
-
-        leaf_depth = node_depth[
-            path[-1]
-        ]
-
-        if leaf_depth <= 0:
-            continue
-
-        for node in path:
-            if is_leaves[node]:
-                continue
-
-            feature_index = (
-                estimator.tree_.feature[node]
-            )
-
-            if feature_index < 0:
-                continue
-
-            contribution = (
-                1.0 / leaf_depth
-                - 1.0 / max_depth
-            )
-
-            cfi[feature_index] += contribution
-            counters[feature_index] += 1
-
-    fi = np.divide(
-        cfi,
-        counters,
-        out=np.zeros_like(cfi),
-        where=counters > 0,
-    )
-
-    elapsed_time = (
-        time.time() - start_time
-    )
-
-    return fi, elapsed_time
+        features = estimator.tree_.feature[path]
+        occurrences = np.bincount(features[features >= 0], minlength=p)
+        cfi += occurrences * (1.0 / depth - 1.0 / max_depth)
+        counts += occurrences
+    values = np.divide(cfi, counts, out=np.zeros_like(cfi), where=counts > 0)
+    return values, perf_counter() - start
