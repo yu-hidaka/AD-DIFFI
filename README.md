@@ -36,6 +36,7 @@ Features without eligible split support, and features whose reference standard d
 are treated as not evaluable (reported as NA) and are never used to pad the top-k selection.
 
 ## Repository structure
+```text
 AD-DIFFI/
 ├── notebooks/
 │   ├── 01_simulation_feature_type_asymmetry.ipynb
