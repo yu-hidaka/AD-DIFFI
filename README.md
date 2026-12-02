@@ -64,7 +64,7 @@ AD-DIFFI/
 ├── .gitignore
 ├── requirements.txt
 └── README.md
-
+```
 The three modules `baseline_method.py`, `core.py`, and `permutation.py` are the public implementation.
 Everything under `src/ad_diffi/legacy/` is superseded, is not imported by `ad_diffi`, and is not used by the notebooks.
 
