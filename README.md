@@ -38,28 +38,29 @@ are treated as not evaluable (reported as NA) and are never used to pad the top-
 ## Repository structure
 AD-DIFFI/
 ├── notebooks/
-│ ├── 01_simulation_feature_type_asymmetry.ipynb
-│ ├── 02_simulation_binary_signal_vs_noise.ipynb
-│ ├── 03_simulation_Validation_of_Hybrid_Permutation_Standardized_AD_DIFFI.ipynb
-│ ├── 04_Real_World_Analysis_Raw_Thyroid.ipynb
-│ ├── 05_Real_World_Analysis_Raw_Thyroid_subset.ipynb
-│ ├── 06_Real_World_Analysis_Stroke.ipynb
-│ ├── 07_Real_World_Analysis_Breast_cancer.ipynb
-│ └── 08_Real_World_Analysis_Hepatitis.ipynb
+│   ├── 01_simulation_feature_type_asymmetry.ipynb
+│   ├── 02_simulation_binary_signal_vs_noise.ipynb
+│   ├── 03_simulation_Validation_of_Hybrid_Permutation_Standardized_AD_DIFFI.ipynb
+│   ├── 04_Real_World_Analysis_Raw_Thyroid.ipynb
+│   ├── 05_Real_World_Analysis_Raw_Thyroid_subset.ipynb
+│   ├── 06_Real_World_Analysis_Stroke.ipynb
+│   ├── 07_Real_World_Analysis_Breast_cancer.ipynb
+│   └── 08_Real_World_Analysis_Hepatitis.ipynb
 ├── scripts/
-│ ├── depth_purity_s1.py
-│ ├── plot_fig_s2.py
-│ └── validate_permutation_budget.py
+│   ├── depth_purity_s1.py
+│   ├── plot_fig_s2.py
+│   └── validate_permutation_budget.py
 ├── src/ad_diffi/
-│ ├── _init_.py
-│ ├── baseline_method.py # Original DIFFI
-│ ├── core.py # Raw AD-DIFFI
-│ ├── permutation.py # Hybrid permutation standardization
-│ └── legacy/ # Superseded modules kept for reference only
+│   ├── __init__.py
+│   ├── baseline_method.py      # Original DIFFI
+│   ├── core.py                 # Raw AD-DIFFI
+│   ├── permutation.py          # Hybrid permutation standardization
+│   └── legacy/                 # Superseded modules kept for reference only
 ├── tests/
-│ ├── test_core.py
-│ ├── test_permutation.py
-│ └── test_raw_equivalence.py
+│   ├── test_core.py
+│   ├── test_permutation.py
+│   └── test_raw_equivalence.py
+├── .gitignore
 ├── requirements.txt
 └── README.md
 
