@@ -1,158 +1,154 @@
-# AD-DIFFI: Adjusted Depth-based Isolation Forest Feature Importance for Robust Feature Ranking on Mixed-type Data
+# AD-DIFFI
 
-Official implementation of the method described in the manuscript:  
-**"Adjusted Depth-based Isolation Forest Feature Importance for Robust Feature Ranking on Mixed-type Data"**
+Code and notebooks for **"Enrichment-Based Feature Importance for Isolation Forests with Mixed-Type Data"**
+(Yu Hidaka, Toru Imai, Katsuhiro Omae).
 
-## Overview
+AD-DIFFI is an enrichment-based extension of DIFFI (Depth-based Isolation Forest Feature Importance)
+for Isolation Forest models fitted to tabular data that contain both continuous and binary features.
+It is designed to reduce the feature-type asymmetry of the original DIFFI score.
 
-AD-DIFFI (Adjusted Depth-based Isolation Forest Feature Importance) is a feature importance framework for Isolation Forest designed for **mixed-type medical and biological datasets**. The method extends the original DIFFI framework to address feature-type asymmetry between continuous and binary variables, which can distort feature rankings and reduce interpretability in heterogeneous anomaly detection settings.
+## Method overview
 
-AD-DIFFI addresses these issues through two key components:
+AD-DIFFI is computed on a fitted Isolation Forest; the trees are not refitted.
 
-- **Root-Split-Only (RSO):** Restricts the contribution of binary features to root splits, capturing their global separation role while reducing instability from deeper nodes.
-- **Noise-based Z-score normalization:** Standardizes raw feature scores against type-specific null noise references, improving comparability across feature types and datasets.
+1. **Unscaled split imbalance.** Each split is weighted by the imbalance of its training counts, without rescaling.
+2. **Node-level outlier enrichment.** For each split, the absolute difference between the proportions of
+   model-defined outliers in the two child nodes is used as the contribution.
+   Model-defined outliers are identified with `model.predict(X) == -1`.
+3. **Inverse path-length weighting.** Contributions are weighted by the inverse of the path length.
+4. **Root-Split-Only (RSO) eligibility.** A binary feature is eligible only at the root split of a tree.
+   Continuous features are eligible at every split.
+5. **Hybrid permutation standardization.** The raw score of each feature is standardized against a
+   feature-specific permutation reference, computed with the fitted forest held fixed.
+   Model-defined outlier labels are recomputed after each permutation.
+   - Binary features: exact enumeration when the number of distinct placements is at most 10,000.
+   - Otherwise (and for continuous features): Monte Carlo permutation with B = 100 draws.
 
-This design improves signal-noise separation and feature-type fairness while preserving the structural interpretability of Isolation Forest.
+Three scores are compared throughout the repository:
 
-## Manuscript Information
+| Name in the code and paper | Description |
+|---|---|
+| Original DIFFI | Depth-based DIFFI with tree-level grouping of in-bag observations |
+| Raw AD-DIFFI | Enrichment-based score with RSO eligibility, without standardization |
+| Hybrid-standardized AD-DIFFI | Raw AD-DIFFI standardized against the permutation reference |
 
-This repository is aligned with the latest manuscript version:
+Features without eligible split support, and features whose reference standard deviation is not positive and finite,
+are treated as not evaluable (reported as NA) and are never used to pad the top-k selection.
 
-**Adjusted Depth-based Isolation Forest Feature Importance for Robust Feature Ranking on Mixed-type Data**
-
-**Authors**
-- Yu Hidaka
-- Toru Imai
-- Katsuhiro Omae
-
-The manuscript proposes AD-DIFFI as an extension of DIFFI for anomaly detection with mixed continuous and binary features, and validates the method using simulation studies and multiple clinical benchmark datasets.
-
-## Repository Structure
-
-```text
+## Repository structure
 AD-DIFFI/
-├── src/
-│   └── ad_diffi/
-│       ├── __init__.py
-│       └── core.py
 ├── notebooks/
-│   ├── 01_Simulation_chapter3_bias_identification.ipynb
-│   ├── 02_Simulation_chapter4_lambda_analysis.ipynb
-│   ├── 03_Simulation_chapter5_rso_zscore_validation.ipynb
-│   ├── 04_Real_World_Analysis_Annthyroid.ipynb
-│   ├── 05_Real_World_Analysis_Stroke.ipynb
-│   ├── 06_Real_World_Analysis_Breast_cancer.ipynb
-│   ├── 07_Real_World_Analysis_Thyroid_subset.ipynb
-│   └── 08_Real_World_Analysis_Hepatitis.ipynb
+│ ├── 01_simulation_feature_type_asymmetry.ipynb
+│ ├── 02_simulation_binary_signal_vs_noise.ipynb
+│ ├── 03_simulation_Validation_of_Hybrid_Permutation_Standardized_AD_DIFFI.ipynb
+│ ├── 04_Real_World_Analysis_Raw_Thyroid.ipynb
+│ ├── 05_Real_World_Analysis_Raw_Thyroid_subset.ipynb
+│ ├── 06_Real_World_Analysis_Stroke.ipynb
+│ ├── 07_Real_World_Analysis_Breast_cancer.ipynb
+│ └── 08_Real_World_Analysis_Hepatitis.ipynb
+├── scripts/
+│ ├── depth_purity_s1.py
+│ ├── plot_fig_s2.py
+│ └── validate_permutation_budget.py
+├── src/ad_diffi/
+│ ├── _init_.py
+│ ├── baseline_method.py # Original DIFFI
+│ ├── core.py # Raw AD-DIFFI
+│ ├── permutation.py # Hybrid permutation standardization
+│ └── legacy/ # Superseded modules kept for reference only
+├── tests/
+│ ├── test_core.py
+│ ├── test_permutation.py
+│ └── test_raw_equivalence.py
 ├── requirements.txt
 └── README.md
-```
+
+The three modules `baseline_method.py`, `core.py`, and `permutation.py` are the public implementation.
+Everything under `src/ad_diffi/legacy/` is superseded, is not imported by `ad_diffi`, and is not used by the notebooks.
 
 ## Installation
 
-This project requires Python 3.12 or later.
-
-Clone the repository from the main branch and install the dependencies:
-
 ```bash
-git clone https://github.com/yu-hidaka/AD-DIFFI.git
+git clone [https://github.com/yu-hidaka/AD-DIFFI.git](https://github.com/yu-hidaka/AD-DIFFI.git)
 cd AD-DIFFI
 pip install -r requirements.txt
+export PYTHONPATH=src        # Windows (PowerShell): $env:PYTHONPATH = "src"
 ```
 
-## Usage
+The notebooks are written for Google Colab. The first cell of each notebook clones this repository
+into `/content/AD-DIFFI` and adds `src/` to the import path. If a Colab runtime holds an older clone,
+delete `/content/AD-DIFFI` and run the first cell again.
 
-To reproduce the analyses, run the notebooks included in this repository.
+## Notebooks
 
-### Environment setup
+| Notebook | Content |
+|---|---|
+| 01 | Initial simulation: feature-type asymmetry of Original DIFFI under a null setting |
+| 02 | Initial simulation: binary signal versus binary noise |
+| 03 | Main simulation: validation of Hybrid-standardized AD-DIFFI across nine scenarios (S1–S9), 100 replications each |
+| 04 | Real-world analysis: full Thyroid0387 (UCI) |
+| 05 | Real-world analysis: stratified 1,000-observation subset of Thyroid0387 (sample-size sensitivity) |
+| 06 | Real-world analysis: Stroke Prediction (Kaggle) |
+| 07 | Real-world analysis: Breast Cancer survival (Kaggle, SEER-derived) |
+| 08 | Real-world analysis: Hepatitis (UCI) |
 
-Add the following lines to the first cell of your notebook:
+### Real-world protocol (notebooks 04–08)
 
-```python
-import sys
-import os
+- 20 stratified train/test splits with a 30% test partition; all methods share the same partitions.
+- Imputation, attribution, and feature selection use the training partition only
+  (median for continuous and most frequent value for binary predictors).
+- One Isolation Forest per split: 100 trees, no bootstrap, `max_features = 1.0`,
+  maximum subsample size 256 (64 for Hepatitis), contamination fixed at 0.05.
+- Each method selects its six highest-scoring columns; ties are resolved by the original column order.
+- Downstream evaluation: Isolation Forest and class-balanced logistic regression (ROC-AUC and average precision);
+  Cox proportional hazards (C-index) for Breast Cancer survival.
+- A full-feature baseline is reported; it is not size-matched to the six-column subsets.
 
-sys.path.append(os.getcwd())
+### Datasets
+
+| Dataset | Observations | Positives | Predictors (binary / continuous) |
+|---|---|---|---|
+| Thyroid0387 | 9,172 | 232 (2.53%) | 21 (15 / 6) |
+| Thyroid-subset | 1,000 | 25 (2.50%) | 21 (15 / 6) |
+| Stroke | 5,110 | 249 (4.87%) | 21 (18 / 3) |
+| Breast Cancer survival | 4,024 | 616 deaths (15.31%) | 38 (34 / 4) |
+| Hepatitis | 155 | 32 (20.65%) | 19 (13 / 6) |
+
+The Thyroid-subset is derived from the full Thyroid0387 table and is not an independent dataset.
+Raw data are downloaded from their original sources by the notebooks, or must be obtained from
+the UCI Machine Learning Repository (Thyroid0387, Hepatitis) and Kaggle (Stroke, Breast Cancer).
+
+### Output directories and resuming
+
+Notebooks 04 and 05 write results to Google Drive under `AD-DIFFI/results/<RUN_ID>/`.
+Each completed repeat is stored in its own folder with a completion marker, and the run configuration,
+source hashes, and notebook function snapshots are saved with the results.
+
+- `RUN_MODE = "test"` runs a single repeat; `"main"` runs the 20 repeats of the paper.
+- `RESUME = True` reuses completed repeats of a run with an identical configuration.
+  `RESUME = False` refuses to write into an existing output directory.
+- Do not reuse outputs of an older analysis with a different configuration; choose a new `RUN_ID` instead.
+
+## Scripts
+
+| Script | Purpose |
+|---|---|
+| `scripts/depth_purity_s1.py` | Supplementary depth analysis of binary-feature attribution in the primary simulation scenario (S1) |
+| `scripts/plot_fig_s2.py` | Supplementary Figure S2: sensitivity of the Hybrid score to the Monte Carlo permutation budget |
+| `scripts/validate_permutation_budget.py` | Check of the permutation-reference budget |
+
+## Tests
+
+```bash
+PYTHONPATH=src pytest tests/
 ```
-
-### Example execution
-
-```python
-%run notebooks/07_Real_World_Analysis_Thyroid_subset.ipynb
-```
-
-### Kaggle-dependent analyses
-
-For the Stroke (`05`) and Breast Cancer (`06`) notebooks, a Kaggle API token (`kaggle.json`) is required.
-
-1. Upload `kaggle.json` when prompted.
-2. The notebook will automatically configure the Kaggle API and download the required dataset.
-
-## Experiments
-
-This repository contains 8 primary notebooks corresponding to the simulation and benchmark analyses in the manuscript.
-
-### Simulation studies
-
-- **01_Simulation_chapter3_bias_identification.ipynb**  
-  Evaluates feature-type asymmetry in the original DIFFI under null settings.
-
-- **02_Simulation_chapter4_lambda_analysis.ipynb**  
-  Studies the influence of the \(\lambda\) parameter on scoring behavior.
-
-- **03_Simulation_chapter5_rso_zscore_validation.ipynb**  
-  Validates the combined effect of RSO constraints and noise-based Z-score normalization.
-
-### Real-data analyses
-
-- **04_Real_World_Analysis_Annthyroid.ipynb**
-- **05_Real_World_Analysis_Stroke.ipynb**
-- **06_Real_World_Analysis_Breast_cancer.ipynb**
-- **07_Real_World_Analysis_Thyroid_subset.ipynb**
-- **08_Real_World_Analysis_Hepatitis.ipynb**
-
-These notebooks reproduce the benchmark analyses described in the manuscript across multiple clinical mixed-type datasets.
-
-## Interpretation of Scores
-
-AD-DIFFI scores are standardized against type-specific null noise references.
-
-- Higher scores indicate stronger contribution relative to the null baseline.
-- Scores near the null reference indicate weak or noise-like contribution.
-- Score interpretation should follow the current implementation and manuscript definition used in this repository.
-
-## Reproducibility
-
-The repository provides the Python implementation and experimental notebooks corresponding to the manuscript analyses. The associated code repository is:
-
-[https://github.com/yu-hidaka/AD-DIFFI](https://github.com/yu-hidaka/AD-DIFFI)
-
-For consistency, the public release should use **main** as the canonical branch.
-
-## Missing-data handling
-
-Original feature values are retained with missing entries encoded as
-`NaN`. Before train/test splitting, a binary missingness indicator is
-created for every original feature (`<feature>_missing`).
-
-Within each repeated train/test split:
-
-- Continuous variables are imputed using the median of the training fold.
-- Binary and categorical variables are imputed using the most frequent
-  training-fold value.
-- The fitted imputers are applied to both the training and test folds.
-- No imputation statistic is estimated from the test fold.
-- Measurement-status indicators, such as `TSH_measured`, remain in the
-  feature matrix.
-
-This prevents test-fold information from influencing imputation and
-preserves the distinction between an observed value, an unmeasured test,
-and a missing value.
 
 ## Citation
 
-If you use this repository, please cite the manuscript:
+If you use this code, please cite:
 
-**Yu Hidaka, Toru Imai, Katsuhiro Omae.**  
-*Adjusted Depth-based Isolation Forest Feature Importance for Robust Feature Ranking on Mixed-type Data.*  
-Preprint, 2026.
+> Hidaka, Y., Imai, T., Omae, K. Enrichment-Based Feature Importance for Isolation Forests with Mixed-Type Data. Preprint submitted to Elsevier.
+
+## Contact
+
+Yu Hidaka — see the GitHub profile for contact details.
